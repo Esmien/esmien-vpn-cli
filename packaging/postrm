@@ -1,0 +1,17 @@
+#!/bin/sh
+# postrm: reload после снятия юнитов. При purge стираем профиль и движок.
+set -e
+
+if [ -d /run/systemd/system ]
+then
+    systemctl daemon-reload || true
+fi
+
+if [ "$1" = purge ]
+then
+    rm -rf /etc/mihomo
+    rm -rf /opt/mihomo
+    rm -rf /var/lib/esmien-vpn
+fi
+
+exit 0

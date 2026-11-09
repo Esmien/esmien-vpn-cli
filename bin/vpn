@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+# Esmien VPN — управление постоянным туннелем (mihomo в TUN-режиме).
+# Единственная точка входа: vpn on|off|status|edit|update|engine|setup|help|version
+set -uo pipefail
+
+VERSION='1.0.0'
+CONF_DIR=${VPN_CONF_DIR:-/etc/mihomo}
+MIHOMO_DIR=${VPN_MIHOMO_DIR:-/opt/mihomo}
+MIHOMO=${VPN_MIHOMO:-$MIHOMO_DIR/mihomo}
+TUN=${VPN_TUN:-esmien0}
+UA=${VPN_UA:-ClashMeta/1.19.33}
+
+die() {
+    echo "!! $*" >&2
+    exit 1
+}
+
+need_root() {
+    if [ "$(id -u)" -ne 0 ]
+    then
+        die "нужен root: sudo vpn $*"
+    fi
+}
+
+have_systemd() {
+    command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]
+}
+
+# Путь к внутреннему скрипту: /usr/lib/esmien-vpn, /usr/local/lib/esmien-vpn
+# или каталог рядом с репозиторием (запуск без установки).
+helper() {
+    local name=$1 dir self
+    for dir in "${ESMIEN_VPN_LIBEXEC:-}" /usr/lib/esmien-vpn /usr/local/lib/esmien-vpn
+    do
+        if [ -n "$dir" ] && [ -x "$dir/$name" ]
+        then
+            printf '%s\n' "$dir/$name"
+            return 0
+        fi
+    done
+    self=$(readlink -f "$0")
+    dir=$(cd "$(dirname "$self")/../libexec" 2>/dev/null && pwd)
+    if [ -n "$dir" ] && [ -x "$dir/$name" ]
+    then
+        printf '%s\n' "$dir/$name"
+        return 0
+    fi
+    return 1
+}
+
+svc_state() {
+    if have_systemd
+    then
+        systemctl is-active mihomo 2>/dev/null
+    else
+        printf 'n/a\n'
+    fi
+}
+
+svc_start() {
+    have_systemd || die "systemd недоступен — службу не запустить"
+    systemctl start mihomo || die "служба не стартовала: journalctl -u mihomo -n 30 --no-pager"
+}
+
+svc_stop() {
+    if have_systemd
+    then
+        systemctl stop mihomo
+    fi
+}
+
+wait_tun() {
+    local _
+    for _ in $(seq 1 15)
+    do
+        ip link show "$TUN" >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    return 1
+}
+
+stop_flclash() {
+    local _
+    command -v pgrep >/dev/null 2>&1 || return 0
+    pgrep -i -f flclash >/dev/null || return 0
+    echo "==> закрываю FlClash (держит порт 7890 и маршруты)"
+    pkill -i -f flclash
+    for _ in $(seq 1 15)
+    do
+        ip link show 2>/dev/null | grep -qi flclash || return 0
+        sleep 1
+    done
+    echo "!! FlClash всё ещё держит интерфейс — выйди из него вручную и повтори" >&2
+    return 1
+}
+
+exit_ip() {
+    curl -s -4 --max-time 10 https://api.ipify.org 2>/dev/null
+}
+
+update_profile() {
+    local updater
+    updater=$(helper vpn-sub-update) || die "не найден vpn-sub-update — переустанови пакет"
+    "$updater" "$@"
+}
+
+cmd_status() {
+    local url name tok addrs ip
+    url=""
+    if [ -r "$CONF_DIR/sub.url" ]
+    then
+        url=$(tr -d '[:space:]' < "$CONF_DIR/sub.url")
+    fi
+    name=$(cat "$CONF_DIR/sub.name" 2>/dev/null)
+    tok=${url##*/}
+    printf 'версия:   %s\n' "$VERSION"
+    printf 'профиль:  %s (…%s)\n' "${name:-—}" "${tok: -4}"
+    printf 'служба:   %s\n' "$(svc_state)"
+    addrs=""
+    if command -v ip >/dev/null 2>&1
+    then
+        addrs=$(ip -br addr show "$TUN" 2>/dev/null | awk '{print $3}')
+    fi
+    if [ -n "$addrs" ]
+    then
+        printf 'tun:      %s %s\n' "$TUN" "$addrs"
+    else
+        printf 'tun:      нет\n'
+    fi
+    if command -v pgrep >/dev/null 2>&1 && pgrep -i -f flclash >/dev/null
+    then
+        printf 'flclash:  запущен\n'
+    else
+        printf 'flclash:  не запущен\n'
+    fi
+    if [ -f "$CONF_DIR/config.yaml" ]
+    then
+        printf 'конфиг:   %s\n' "$(stat -c '%y' "$CONF_DIR/config.yaml" | cut -d. -f1)"
+    fi
+    ip=$(exit_ip)
+    printf 'выход:    %s\n' "${ip:-—}"
+}
+
+cmd_on() {
+    local ip
+    need_root on
+    [ -x "$MIHOMO" ] || die "нет $MIHOMO — поставь движок: sudo vpn engine install"
+    [ -s "$CONF_DIR/sub.url" ] || die "ссылка подписки не задана — sudo vpn edit <url>"
+    stop_flclash || exit 1
+    echo "==> обновляю профиль"
+    update_profile || exit 1
+    svc_start
+    wait_tun || die "TUN не поднялся: journalctl -u mihomo -n 30 --no-pager"
+    sleep 2
+    ip=$(exit_ip)
+    [ -n "$ip" ] || die "через туннель нет интернета — sudo vpn off, затем vpn on"
+    echo "==> ВКЛ. Выход: $ip"
+}
+
+cmd_off() {
+    need_root off
+    svc_stop
+    sleep 1
+    if ip link show "$TUN" >/dev/null 2>&1
+    then
+        echo "!! интерфейс $TUN остался: ip link del $TUN" >&2
+    fi
+    echo "==> ВЫКЛ. FlClash можно запускать"
+}
+
+cmd_edit() {
+    local editor
+    need_root edit
+    editor=$(helper vpn-sub-edit) || die "не найден vpn-sub-edit — переустанови пакет"
+    exec "$editor" "$@"
+}
+
+cmd_update() {
+    need_root update
+    update_profile "$@"
+}
+
+engine_installed() {
+    [ -x "$MIHOMO" ]
+}
+
+engine_install() {
+    local arch asset ver url tmp
+    need_root engine install
+    command -v curl >/dev/null 2>&1 || die "нет curl"
+    command -v python3 >/dev/null 2>&1 || die "нет python3"
+    case "$(uname -m)" in
+        x86_64)            asset=amd64-compatible ;;
+        aarch64|arm64)     asset=arm64 ;;
+        armv7l)            asset=armv7 ;;
+        *)                 die "неизвестная архитектура: $(uname -m)" ;;
+    esac
+    echo "==> узнаю последнюю версию mihomo"
+    ver=$(curl -fsSL --max-time 30 https://api.github.com/repos/MetaCubeX/mihomo/releases/latest \
+          | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))') \
+          || die "не смог узнать версию с GitHub"
+    url="https://github.com/MetaCubeX/mihomo/releases/download/v${ver}/mihomo-linux-${asset}-v${ver}.gz"
+    tmp=$(mktemp -d)
+    echo "==> качаю mihomo $ver ($asset)"
+    curl -fsSL --max-time 300 -o "$tmp/mihomo.gz" "$url" || die "скачивание не удалось: $url"
+    gunzip -c "$tmp/mihomo.gz" > "$tmp/mihomo" || die "архив битый"
+    install -d "$MIHOMO_DIR"
+    install -m 755 "$tmp/mihomo" "$MIHOMO.new"
+    mv -f "$MIHOMO.new" "$MIHOMO"
+    echo "==> установлено: $("$MIHOMO" -v 2>&1 | head -1)"
+}
+
+cmd_engine() {
+    local sub=${1:-status}
+    if [ "$sub" = status ]
+    then
+        if engine_installed
+        then
+            echo "движок:   $MIHOMO ($("$MIHOMO" -v 2>&1 | head -1))"
+        else
+            echo "движок:   не установлен — sudo vpn engine install"
+        fi
+    elif [ "$sub" = install ] || [ "$sub" = update ]
+    then
+        engine_install
+    else
+        die "usage: vpn engine {status|install}"
+    fi
+}
+
+cmd_setup() {
+    need_root setup
+    if ! engine_installed
+    then
+        engine_install
+    fi
+    if [ -n "${1:-}" ]
+    then
+        "$(helper vpn-sub-edit)" "$1" || exit 1
+    else
+        "$(helper vpn-sub-edit)" || exit 1
+    fi
+    if have_systemd
+    then
+        systemctl enable mihomo mihomo-update.timer
+    fi
+    cmd_on
+}
+
+cmd_help() {
+    local bin
+    bin=$(basename "$0")
+    cat <<TXT
+Esmien VPN $VERSION — постоянный туннель на mihomo (TUN), без окон и трея.
+
+  sudo $bin setup [url]   всё сразу: движок mihomo, ссылка, служба, включение
+  sudo $bin on            поднять: обновить профиль, закрыть FlClash,
+                          дождаться $TUN, напечатать выходной IP
+  sudo $bin off           снять туннель (FlClash снова свободен)
+  sudo $bin status        профиль (имя и токен), служба, интерфейс, конфиг, IP
+  sudo $bin edit          сменить ссылку подписки — спросит и проверит
+  sudo $bin edit <url>    то же одной строкой: /sub/<токен>, /u/<токен> или токен
+  sudo $bin edit -        ссылка из stdin
+  sudo $bin edit --show   показать текущую ссылку целиком
+  sudo $bin update        пересобрать профиль из подписки (без включения)
+  sudo $bin engine status | install
+                          движок mihomo в $MIHOMO_DIR
+  sudo $bin help          эта справка
+  $bin version            версия
+
+Файлы:
+  $CONF_DIR/sub.url             ссылка подписки, 0600
+  $CONF_DIR/sub.name            имя профиля (заголовок profile-title)
+  $CONF_DIR/config.yaml         действующий конфиг mihomo
+  $MIHOMO                       бинарник mihomo
+  /etc/systemd/system/mihomo.service
+  /etc/systemd/system/mihomo-update.timer
+
+Если что-то не так:
+  journalctl -u mihomo -n 30 --no-pager
+  ip -br addr show $TUN
+TXT
+}
+
+cmd=${1:-status}
+if [ $# -gt 0 ]
+then
+    shift
+fi
+
+if [ "$cmd" = on ]
+then
+    cmd_on "$@"
+elif [ "$cmd" = off ]
+then
+    cmd_off "$@"
+elif [ "$cmd" = status ]
+then
+    cmd_status "$@"
+elif [ "$cmd" = edit ]
+then
+    cmd_edit "$@"
+elif [ "$cmd" = update ]
+then
+    cmd_update "$@"
+elif [ "$cmd" = engine ]
+then
+    cmd_engine "$@"
+elif [ "$cmd" = setup ]
+then
+    cmd_setup "$@"
+elif [ "$cmd" = version ] || [ "$cmd" = --version ]
+then
+    echo "esmien-vpn $VERSION"
+elif [ "$cmd" = help ] || [ "$cmd" = --help ] || [ "$cmd" = -h ]
+then
+    cmd_help
+else
+    echo "!! неизвестная команда: $cmd" >&2
+    echo "   sudo vpn help" >&2
+    exit 2
+fi

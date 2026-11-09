@@ -1,0 +1,20 @@
+Package: esmien-vpn
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: all
+Maintainer: Vladislav Sorokovykh <esmien@esmien.ru>
+Depends: bash (>= 5.0), curl, python3, iproute2, systemd, ca-certificates, gzip
+Recommends: procps
+Installed-Size: @SIZE@
+Homepage: https://github.com/Esmien/esmien-vpn-cli
+Description: Esmien VPN — постоянный туннель на mihomo (TUN)
+ CLI для always-on VPN без графического клиента: mihomo живёт службой
+ systemd, перехватывает трафик TUN-интерфейсом esmien0, профиль тянется
+ по подписке и обновляется таймером.
+ .
+ Команды: vpn setup <url>, vpn on, vpn off, vpn status, vpn edit,
+ vpn update, vpn engine install.
+ .
+ Бинарник mihomo в пакет не входит: он скачивается командой
+ vpn engine install (или vpn setup) с официальных релизов MetaCubeX.

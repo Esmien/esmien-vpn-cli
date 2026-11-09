@@ -1,0 +1,41 @@
+# Esmien VPN
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: false
+
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - 1.1.1.1
+
+proxies:
+  - name: "test-node"
+    type: vless
+    server: 127.0.0.1
+    port: 8443
+    uuid: 00000000-0000-0000-0000-000000000000
+    network: ws
+    tls: true
+    udp: true
+    sni: vpn.esmien.ru
+    servername: vpn.esmien.ru
+    client-fingerprint: chrome
+    alpn: [http/1.1]
+    ws-opts:
+      path: "/general"
+      headers:
+        Host: vpn.esmien.ru
+
+proxy-groups:
+  - name: "Esmien VPN"
+    type: select
+    proxies:
+      - test-node
+
+rules:
+  - MATCH,Esmien VPN

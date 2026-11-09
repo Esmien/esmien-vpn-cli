@@ -1,0 +1,22 @@
+#!/bin/sh
+# postinst: каталог для профиля + перечитать юниты. Туннель сам не включаем.
+set -e
+
+install -d -m 700 /etc/mihomo
+
+if [ -d /run/systemd/system ]
+then
+    systemctl daemon-reload || true
+fi
+
+cat <<'MSG'
+Esmien VPN установлен.
+
+Первый запуск:
+  sudo vpn setup 'https://<хост>/sub/<токен>'
+
+Дальше: sudo vpn on | off | status, справка — vpn help.
+Движок mihomo ставится отдельно: sudo vpn engine install.
+MSG
+
+exit 0

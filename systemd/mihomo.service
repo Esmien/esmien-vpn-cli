@@ -1,0 +1,16 @@
+[Unit]
+Description=Esmien VPN — mihomo (TUN)
+Documentation=file:///usr/share/doc/esmien-vpn/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/opt/mihomo/mihomo -d /etc/mihomo -f /etc/mihomo/config.yaml
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

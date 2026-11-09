@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Тянет профиль по ссылке из sub.url и пересобирает конфиг mihomo.
+# Новый конфиг проверяется через mihomo -t и только потом подменяет рабочий.
+set -uo pipefail
+
+CONF_DIR=${VPN_CONF_DIR:-/etc/mihomo}
+URL_FILE=$CONF_DIR/sub.url
+MIHOMO=${VPN_MIHOMO:-/opt/mihomo/mihomo}
+UA=${VPN_UA:-ClashMeta/1.19.33}
+LIBEXEC=$(dirname "$(readlink -f "$0")")
+
+fail() {
+    echo "!! $*" >&2
+    exit 1
+}
+
+if [ ! -x "$MIHOMO" ]
+then
+    fail "нет $MIHOMO — поставь движок: sudo vpn engine install"
+fi
+if [ ! -s "$URL_FILE" ]
+then
+    fail "нет $URL_FILE — задай ссылку: sudo vpn edit <url>"
+fi
+SUB=$(tr -d '[:space:]' < "$URL_FILE")
+if [[ "$SUB" != http*://* ]]
+then
+    fail "в $URL_FILE не ссылка"
+fi
+
+TMP=$(mktemp)
+NEW="$CONF_DIR/config.yaml.new"
+trap 'rm -f "$TMP" "$NEW"' EXIT
+
+echo "==> качаю подписку"
+curl -fsS -m 30 -A "$UA" "$SUB" -o "$TMP"
+if [ $? -ne 0 ]
+then
+    fail "подписка не скачалась: токен, порт или сеть"
+fi
+if ! grep -q '^proxies:' "$TMP"
+then
+    fail "пришёл не clash.yaml (сервер отдал другой формат)"
+fi
+
+echo "==> собираю конфиг"
+python3 "$LIBEXEC/merge_profile.py" "$TMP" "$NEW"
+if [ $? -ne 0 ]
+then
+    fail "не смог собрать конфиг из подписки"
+fi
+
+echo "==> проверяю конфиг"
+"$MIHOMO" -t -d "$CONF_DIR" -f "$NEW" >/dev/null
+if [ $? -ne 0 ]
+then
+    fail "конфиг не прошёл проверку mihomo -t"
+fi
+mv "$NEW" "$CONF_DIR/config.yaml"
+chmod 600 "$CONF_DIR/config.yaml"
+echo "==> готово: $(wc -c < "$CONF_DIR/config.yaml") байт, $(grep -c '^  - name:' "$CONF_DIR/config.yaml") узлов"
+
+if systemctl is-active --quiet mihomo 2>/dev/null
+then
+    systemctl restart mihomo && echo "==> mihomo перезапущен"
+else
+    echo "==> туннель выключен — конфиг обновлён, рестарта нет"
+fi

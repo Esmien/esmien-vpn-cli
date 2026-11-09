@@ -1,0 +1,25 @@
+#compdef vpn
+
+_vpn() {
+  local -a cmds
+  if (( CURRENT == 2 ))
+  then
+    cmds=(
+      'on:поднять туннель'
+      'off:снять туннель'
+      'status:состояние'
+      'edit:сменить ссылку подписки'
+      'update:пересобрать профиль'
+      'engine:движок mihomo'
+      'setup:установка с нуля'
+      'help:справка'
+      'version:версия'
+    )
+    _describe 'команда' cmds
+  elif [[ ${words[2]} == engine ]]
+  then
+    _values 'движок' status install
+  fi
+}
+
+_vpn "$@"

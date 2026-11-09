@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Смена/установка ссылки подписки.
+#   vpn edit              -> спросит ссылку
+#   vpn edit <url|токен>  -> сразу из аргумента
+#   vpn edit -            -> ссылка из stdin
+#   vpn edit --show       -> показать текущую ссылку
+set -uo pipefail
+
+CONF_DIR=${VPN_CONF_DIR:-/etc/mihomo}
+URL_FILE=$CONF_DIR/sub.url
+NAME_FILE=$CONF_DIR/sub.name
+DEFAULT_BASE=${VPN_DEFAULT_BASE:-https://vpn.esmien.ru:8443}
+UA=${VPN_UA:-ClashMeta/1.19.33}
+TMP=$(mktemp)
+HDR=$(mktemp)
+trap 'rm -f "$TMP" "$HDR"' EXIT
+
+if [ "$(id -u)" -ne 0 ]
+then
+    echo "нужен root:  sudo vpn edit" >&2
+    exit 1
+fi
+
+prev=""
+prev_name=""
+if [ -s "$URL_FILE" ]
+then
+    prev=$(tr -d '[:space:]' < "$URL_FILE")
+    prev_name=$(cat "$NAME_FILE" 2>/dev/null)
+fi
+
+if [ "${1:-}" = "--show" ]
+then
+    if [ -z "$prev" ]
+    then
+        echo "!! ссылка не задана — sudo vpn edit" >&2
+        exit 1
+    fi
+    printf 'профиль: %s\n' "${prev_name:-—}"
+    printf '%s\n' "$prev"
+    exit 0
+fi
+
+echo "сейчас:  ${prev_name:-—} (…${prev: -4})"
+
+raw="${1:-}"
+if [ "$raw" = "-" ]
+then
+    IFS= read -r raw
+fi
+if [ -z "$raw" ]
+then
+    printf 'Вставь ссылку подписки (или один токен) и Enter: '
+    IFS= read -r raw
+fi
+
+# убираем пробелы, переводы строк и кавычки, которые прилипают при вставке
+raw="${raw//[[:space:]]/}"
+raw="${raw#\'}"
+raw="${raw%\'}"
+raw="${raw#\"}"
+raw="${raw%\"}"
+
+if [ -z "$raw" ]
+then
+    echo "!! пусто — ничего не меняю" >&2
+    exit 1
+fi
+
+if [[ "$raw" == http*://* ]]
+then
+    clean="${raw%%\?*}"
+    clean="${clean%%#*}"
+    clean="${clean%/}"
+    tok="${clean##*/}"
+    url="$clean"
+else
+    tok="$raw"
+    url="${DEFAULT_BASE}/sub/${raw}"
+fi
+
+if ! [[ "$tok" =~ ^[A-Za-z0-9_-]{6,64}$ ]]
+then
+    echo "!! не похоже на токен: '${tok}'" >&2
+    echo "   ожидается https://<хост>/sub/<токен> или сам токен" >&2
+    exit 1
+fi
+
+scheme="${url%%://*}"
+rest="${url#*://}"
+hostport="${rest%%/*}"
+alt="${scheme}://${hostport}/sub/${tok}"
+
+last_code=""
+fetch() {
+    last_code=$(curl -sS -m 25 -A "$UA" -D "$HDR" -o "$TMP" -w '%{http_code}' "$1" 2>/dev/null)
+    last_code=${last_code:-000}
+    if [ "$last_code" = "200" ] && grep -q '^proxies:' "$TMP"
+    then
+        return 0
+    fi
+    return 1
+}
+
+echo "==> проверяю: $url"
+if fetch "$url"
+then
+    final="$url"
+elif [ "$alt" != "$url" ] && fetch "$alt"
+then
+    final="$alt"
+    echo "    пришла страница описания — беру подписку: $alt"
+else
+    if [ "$last_code" = "200" ]
+    then
+        echo "!! ответ 200, но это не clash.yaml" >&2
+        echo "   нужна ссылка .../sub/<токен>, а не страница /u/<токен>" >&2
+    else
+        echo "!! сервер ответил HTTP $last_code" >&2
+        echo "   404 — токен неверный, 000 — хост/порт недоступны с этой машины" >&2
+    fi
+    exit 1
+fi
+nodes=$(grep -c '^  - name:' "$TMP")
+
+name=$(grep -i '^profile-title:' "$HDR" | head -1 | cut -d: -f2- | sed 's/^ *//' | tr -d '\r')
+if [ -z "$name" ]
+then
+    name="Esmien VPN"
+fi
+
+install -d -m 700 "$CONF_DIR"
+printf '%s\n' "$final" > "${URL_FILE}.new"
+printf '%s\n' "$name" > "${NAME_FILE}.new"
+chmod 600 "${URL_FILE}.new"
+mv -f "${URL_FILE}.new" "$URL_FILE"
+mv -f "${NAME_FILE}.new" "$NAME_FILE"
+
+echo "==> сохранено: ${name} (…${tok: -4}), $nodes узлов"
+
+if systemctl is-active --quiet mihomo 2>/dev/null
+then
+    echo "==> туннель включён — применяю сразу"
+    updater=$(dirname "$(readlink -f "$0")")/vpn-sub-update
+    if "$updater"
+    then
+        echo "==> готово: sudo vpn status"
+    else
+        if [ -n "$prev" ]
+        then
+            printf '%s\n' "$prev" > "${URL_FILE}.new"
+            mv -f "${URL_FILE}.new" "$URL_FILE"
+            if [ -n "$prev_name" ]
+            then
+                printf '%s\n' "$prev_name" > "${NAME_FILE}.new"
+                mv -f "${NAME_FILE}.new" "$NAME_FILE"
+            fi
+            echo "!! откатил на прежнюю ссылку" >&2
+        fi
+        exit 1
+    fi
+else
+    echo "==> туннель выключен. Включить: sudo vpn on"
+fi
