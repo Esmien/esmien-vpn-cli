@@ -79,19 +79,98 @@ wait_tun() {
     return 1
 }
 
-stop_flclash() {
-    local _
-    command -v pgrep >/dev/null 2>&1 || return 0
-    pgrep -i -f flclash >/dev/null || return 0
-    echo "==> закрываю FlClash (держит порт 7890 и маршруты)"
-    pkill -i -f flclash
-    for _ in $(seq 1 15)
+MIXED_PORT=${VPN_MIXED_PORT:-7890}
+KEEP_CLIENTS=${VPN_KEEP_CLIENTS:-0}
+
+port_pids() {
+    command -v ss >/dev/null 2>&1 || return 0
+    ss -lptnH "sport = :$MIXED_PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
+}
+
+proc_name() {
+    cat "/proc/$1/comm" 2>/dev/null
+}
+
+# Освобождает наш mixed-port. Убивает только тот процесс, который его реально
+# держит и является Clash-семейством; посторонних не трогает — отказывается.
+release_mixed_port() {
+    local pids pid comm _
+    pids=$(port_pids)
+    [ -z "$pids" ] && return 0
+    for pid in $pids
     do
-        ip link show 2>/dev/null | grep -qi flclash || return 0
+        comm=$(proc_name "$pid")
+        if [ "$comm" = mihomo ]
+        then
+            continue
+        fi
+        case "$comm" in
+            *[Cc]lash*|*[Hh]iddify*)
+                if [ "$KEEP_CLIENTS" = 1 ]
+                then
+                    echo "!! порт $MIXED_PORT держит $comm (pid $pid) — VPN_KEEP_CLIENTS=1, не трогаю" >&2
+                    return 1
+                fi
+                echo "==> порт $MIXED_PORT держит $comm (pid $pid) — останавливаю его"
+                kill -TERM "$pid" 2>/dev/null
+                ;;
+            *)
+                echo "!! порт $MIXED_PORT занят посторонним процессом $comm (pid $pid)" >&2
+                echo "   ничего не убиваю: закрой его сам и повтори sudo vpn on" >&2
+                return 1
+                ;;
+        esac
+    done
+    for _ in $(seq 1 10)
+    do
+        [ -z "$(port_pids)" ] && return 0
         sleep 1
     done
-    echo "!! FlClash всё ещё держит интерфейс — выйди из него вручную и повтори" >&2
+    echo "!! порт $MIXED_PORT всё ещё занят" >&2
     return 1
+}
+
+# Clash-клиент мог поднять свой интерфейс и маршруты, не занимая наш порт.
+clash_pids() {
+    local name
+    for name in FlClash flclash Hiddify hiddify
+    do
+        pgrep -x "$name" 2>/dev/null
+    done | sort -u
+}
+
+stop_clash_tun() {
+    local pids pid iface _
+    iface=$(ip -br link show 2>/dev/null | awk '{print $1}' | grep -Ei 'flclash|hiddify' || true)
+    [ -z "$iface" ] && return 0
+    pids=$(clash_pids)
+    if [ "$KEEP_CLIENTS" = 1 ]
+    then
+        echo "!! интерфейс $iface держит Clash-клиент — VPN_KEEP_CLIENTS=1, не трогаю" >&2
+        return 1
+    fi
+    if [ -z "$pids" ]
+    then
+        echo "!! интерфейс $iface есть, но процесс не опознан — закрой клиент вручную" >&2
+        return 1
+    fi
+    echo "==> закрываю Clash-клиент (держит $iface и маршруты)"
+    for pid in $pids
+    do
+        kill -TERM "$pid" 2>/dev/null
+    done
+    for _ in $(seq 1 15)
+    do
+        ip -br link show 2>/dev/null | grep -Eqi 'flclash|hiddify' || return 0
+        sleep 1
+    done
+    echo "!! интерфейс $iface всё ещё есть — выйди из клиента вручную и повтори" >&2
+    return 1
+}
+
+prepare_network() {
+    release_mixed_port || return 1
+    stop_clash_tun
 }
 
 exit_ip() {
@@ -146,7 +225,7 @@ cmd_on() {
     need_root on
     [ -x "$MIHOMO" ] || die "нет $MIHOMO — поставь движок: sudo vpn engine install"
     [ -s "$CONF_DIR/sub.url" ] || die "ссылка подписки не задана — sudo vpn edit <url>"
-    stop_flclash || exit 1
+    prepare_network || exit 1
     echo "==> обновляю профиль"
     update_profile || exit 1
     svc_start
@@ -254,7 +333,8 @@ cmd_help() {
 Esmien VPN $VERSION — постоянный туннель на mihomo (TUN), без окон и трея.
 
   sudo $bin setup [url]   всё сразу: движок mihomo, ссылка, служба, включение
-  sudo $bin on            поднять: обновить профиль, закрыть FlClash,
+  sudo $bin on            поднять: обновить профиль, освободить порт $MIXED_PORT
+                          (FlClash гасится только если он реально мешает),
                           дождаться $TUN, напечатать выходной IP
   sudo $bin off           снять туннель (FlClash снова свободен)
   sudo $bin status        профиль (имя и токен), служба, интерфейс, конфиг, IP
