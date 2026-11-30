@@ -20,6 +20,8 @@ MetaCubeX (amd64-compatible / arm64 / armv7).
 
 **Из deb** (рекомендуется):
 
+Готовый пакет последней версии лежит в `dist/` прямо в репозитории.
+
 ```bash
 make deb                                  # или взять готовый из dist/
 sudo apt install ./dist/esmien-vpn_1.0.0_all.deb
